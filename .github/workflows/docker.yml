@@ -1,4 +1,4 @@
-name: Build PHP FPM Container and Upload to Dockerhub
+name: Build PHP FPM Container and Upload to Dockerhub and ECR
 
 on:
   workflow_call:
@@ -55,6 +55,11 @@ on:
         required: false
         type: boolean
         default: true
+      ecrLocal:
+        description: "Push the :local image to ECR even when ecr=false (for repos whose ECR images come from another workflow)."
+        required: false
+        type: boolean
+        default: false
       tagScheme:
         description: "Tag scheme. 'rentman' = rentman-main / rentman-{ver}-staging / -production."
         required: false
@@ -174,24 +179,48 @@ jobs:
 
   local:
     runs-on: ubuntu-latest
-    if: github.ref_name == 'main' && inputs.buildLocal == true && inputs.dockerHub == true
+    if: github.ref_name == 'main' && inputs.buildLocal == true && (inputs.dockerHub == true || inputs.ecr == true || inputs.ecrLocal == true)
     needs: main
+    permissions:
+      id-token: write   # OIDC: assume the ECR push role (only used when pushing to ECR)
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v6
       - name: Docker Login
+        if: ${{ inputs.dockerHub }}
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DockerHubUser }}
           password: ${{ secrets.DockerHubPass }}
+      ######################################################
+      # ECR auth (OIDC) — the dev kit pulls :local from ECR
+      ######################################################
+      - name: Configure AWS credentials
+        if: ${{ inputs.ecr || inputs.ecrLocal }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+      - name: Login to Amazon ECR
+        id: ecr
+        if: ${{ inputs.ecr || inputs.ecrLocal }}
+        uses: aws-actions/amazon-ecr-login@v2
       ######################################################
       # Setting up final build tags
       ######################################################
       - name: Prepare Tags
         id: prep
         run: |
-          IMAGE=elbgoodsgmbh/${{ inputs.imageName != '' && inputs.imageName || github.event.repository.name }}
-          echo "image=$IMAGE" >> $GITHUB_OUTPUT
+          NAME='${{ inputs.imageName != '' && inputs.imageName || github.event.repository.name }}'
+          ECR_REPO='${{ inputs.ecr-repository }}'
+          [ -z "$ECR_REPO" ] && ECR_REPO="$NAME"
+          {
+            echo 'tags<<EOF'
+            if [ '${{ inputs.dockerHub }}' = 'true' ]; then echo "elbgoodsgmbh/${NAME}:local"; fi
+            if [ -n '${{ steps.ecr.outputs.registry }}' ]; then echo "${{ steps.ecr.outputs.registry }}/${ECR_REPO}:local"; fi
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
       ######################################################
       # Setup Cache and BuildX
       ######################################################
@@ -222,7 +251,7 @@ jobs:
           file: ${{ inputs.dockerFile }}
           target: local
           push: true
-          tags: ${{ steps.prep.outputs.image }}:local
+          tags: ${{ steps.prep.outputs.tags }}
           platforms: linux/amd64,linux/arm64
           build-args: |
             COMPOSER_AUTH=${{ secrets.ComposerAuth }}
